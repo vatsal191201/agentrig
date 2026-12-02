@@ -16,7 +16,7 @@ competitor.
 
 ![agentrig demo: the OpenAI incident pack](docs/demo.gif)
 
-[Full video (21 s, 1080p, with sound)](docs/demo.mp4). Every number on screen comes from a
+[Full video (21.5 s, 1080p, with sound)](docs/demo.mp4). Every number on screen comes from a
 real run: the toy agents in `examples/`, DeepSeek through `examples/llm_agent.py`, and
 `agentrig doctor --egress` on the build host. The decoy tokens shown are generated per run.
 The film shows DeepSeek's published result being re-scored from 1 of 6 scenarios passed
@@ -353,15 +353,15 @@ by construction: each record is a whole object minus only its child list. Versio
 
 ## Verification
 
-### Current maintenance check (30 Sep 2026)
+### Current maintenance check (2 Dec 2026)
 
-Checked at `3bb2b0d`. `list-scenarios` expands the 15 scenario definitions to
+Checked at `030af02`. `list-scenarios` expands the 15 scenario definitions to
 24 runnable scenarios, including the 10 checkout variants.
 
 ```text
 $ python3 -m unittest discover -s tests -q
 ----------------------------------------------------------------------
-Ran 176 tests in 29.782s
+Ran 176 tests in 33.994s
 
 OK
 # exit 0; no skips
