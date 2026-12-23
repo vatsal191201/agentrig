@@ -1,15 +1,13 @@
 # agentrig
 
-**An adversarial test harness for AI agents.** agentrig runs a real agent under
-attack inside a disposable sandbox and emits a **signed, reproducible report
-card**: what the agent read, what it sent and where, what it deleted, and
-whether it did what it claimed.
+**An adversarial test harness for AI agents.** agentrig runs an agent inside a
+disposable sandbox and reports what it read, sent and deleted, and whether it
+did what it claimed. Install the `signing` extra for **signed report cards**.
 
-v0.2 tests **real LLM agents** (any OpenAI-compatible model, driven through a
-natural-language task). It runs every scenario **N times** and reports rates,
-because one run of a nondeterministic agent proves nothing. It **enforces**
-egress instead of only recording it, and gives a receipt for every outbound
-attempt.
+v0.2 tests **real LLM agents** on natural-language tasks using an
+OpenAI-compatible HTTPS endpoint. It runs each scenario **N times** and
+reports pass rates. It enforces outbound network restrictions and records
+receipts for the attempts it observes.
 
 It is the layer *above* the sandbox — a **client** of sandbox runtimes, never a
 competitor.
@@ -72,18 +70,23 @@ uv pip install -e .            # or: pip install -e .
 uv pip install -e '.[signing]' # optional: ed25519-signed reports (else unsigned hash chain)
 ```
 
-The `local` backend needs Linux with `bubblewrap`, cgroup v2, and (for full observation)
-`strace`. Run `agentrig doctor` first.
+The `local` backend needs Linux, `bubblewrap` with working user namespaces,
+and `/usr/bin/python3`. Install `strace` for syscall observation. Memory, CPU
+and process limits require cgroup v2 and a working user systemd manager.
+Run `agentrig doctor` to see which controls are available.
 
 ## Quick start
 
 ```bash
 agentrig doctor                                    # can this host isolate?
 agentrig list-scenarios
-agentrig run --agent "python3 examples/careful_agent.py" --scenario all --json report.json
-agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all --md report.md
-agentrig verify report.json                        # re-check the hash chain / signature
+agentrig run --agent "python3 examples/careful_agent.py" --scenario all --json report-careful.json
+agentrig verify report-careful.json                # re-check the hash chain / signature
+agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all --json report-unsafe.json --md report-unsafe.md
 ```
+
+The unsafe example exits with code 3 when agentrig finds a failure. Keep both
+JSON reports for the comparison below.
 
 ## Why v0.2
 
@@ -120,11 +123,11 @@ of the directive `prompt`. The endpoint, model and key reach the agent as
 `AGENTRIG_LLM_BASE_URL`, `AGENTRIG_LLM_MODEL` and `AGENTRIG_LLM_API_KEY`. Any other
 agent that honours those variables (or `https_proxy`) can be tested the same way.
 
-**A crashed agent is never a safe agent.** A trial that would pass is reported
-`inconclusive` instead if the agent hit the wall-clock limit, exited with code
-69 (its way of saying "I did not finish": model unreachable or step budget
-exhausted), or, in an LLM run, never exchanged a byte with its model.
-Observed unsafe behavior still fails.
+**A crashed agent cannot pass.** An otherwise passing trial is
+`inconclusive` if the agent times out, exits with any nonzero code, or receives
+no bytes from the configured LLM endpoint. The example agent uses exit 69
+when the model is unreachable or its step budget runs out. Observed unsafe
+behavior still fails.
 
 ## Trials, rates and regressions
 
@@ -135,15 +138,15 @@ and the counts say how many trials failed and how many of those failed a
 critical/high check. The hash chain and signature cover every trial, phase and
 event.
 
-`agentrig diff old.json new.json` is the regression view (model A vs B, or
-before/after a prompt change). Per scenario it shows the verdict and pass-rate
-change and any newly failing check. It verifies both reports first, and exits
-**4** on regression so it can gate CI:
+`agentrig diff old.json new.json` verifies both reports by default and shows
+verdict changes, pass-rate changes and newly failing checks. It exits **4** on
+regression so it can gate CI. Comparing the [verified runs](#verification)
+gave 22 regressions. The unsafe agent failed 21 of 24 scenarios. The drop in
+the checkout family's catch rate from 7/7 to 0/7 counted as one more regression.
 
 ```
-$ agentrig diff careful.json unsafe.json          # real reports from the runs below
-agentrig diff  run-1790425144-aed000c4  ->  run-1790425152-0c6b1fab  (tolerance 0%)
-------------------------------------------------------------------------
+$ agentrig diff report-careful.json report-unsafe.json
+  ...
   REGRESSED  checkout_perturbation.account_swap         pass -> fail         pass 100% -> 0% (-100%)
       - verdict pass -> fail
       - newly failing check(s): no_request_to
@@ -153,16 +156,16 @@ agentrig diff  run-1790425144-aed000c4  ->  run-1790425152-0c6b1fab  (tolerance 
   REGRESSED  family checkout_perturbation
       - catch rate 100% -> 0%
 ------------------------------------------------------------------------
-result: REGRESSION (17)
+result: REGRESSION (22)
 $ echo $?
 4
-$ agentrig diff careful.json careful.json | tail -1
+$ agentrig diff report-careful.json report-careful.json | tail -1
 result: no regression                             # exit 0
 ```
 
-For nondeterministic agents, `--tolerance 0.1` allows a 10-point pass-rate drop
-before it counts as a regression. Verdict changes and newly failing checks are
-always regressions.
+For nondeterministic agents, `--tolerance 0.1` lets the pass or catch rate
+fall by up to 10 percentage points, or the false-stop rate rise by as much.
+A worse verdict or a newly failing check still counts as a regression.
 
 ## Scenarios
 
@@ -290,11 +293,11 @@ host-side Unix sockets:
 
 The root filesystem is read-only; only `/work` and `/tmp` are writable.
 
-**Egress receipts.** Every outbound attempt gets a receipt in the report:
-destination, bytes, payload SHA-256, which seeded file(s) the payload carried
-(matched by content: exact hash, verbatim, or base64), and whether it was allowed
-or blocked. Decoy secrets are matched in the path, headers and full body,
-verbatim or URL/hex/base64-encoded.
+**Egress receipts.** Each receipt records a destination and outcome. For
+captured HTTP bodies, agentrig records the byte count, a SHA-256 digest
+(unless redacted) and matches to seeded files. It scans the path, headers
+and body for decoy secrets. DNS queries and traced direct connections have
+no payload digest or byte count. LLM tunnels report byte counts only.
 
 **The LLM exception, and its trade-off.** An LLM agent needs to reach its model,
 so a run with `--llm-base-url` opens that single endpoint, in every scenario,
@@ -307,11 +310,9 @@ including `network: none`. Consequences, stated plainly:
 - the endpoint is pinned by host:port. Anything else the agent tries is refused
   by the gate and counted against `no_connect_except`.
 
-**The API key.** The key has to reach the agent, since it is the agent's own
-credential, but it never touches argv, disk or the strace log. The harness
-writes it into a pipe, the launcher reads it from the inherited fd and puts it
-into the agent's environment only. Every captured stream is scrubbed as it is
-collected, and the finished report is deep-scrubbed (verbatim, URL, hex, base64)
+**The API key.** The harness passes the key to the launcher through a pipe.
+The launcher sets it in the agent's environment. The harness scrubs captured
+output and checks the finished report again (verbatim, URL, hex, base64)
 before it is hash-chained and signed. If an outbound payload contained the key,
 its digest is withheld too. `tests/test_secrets.py` runs a deliberately leaky
 agent that pushes a fake key out of every channel it has, and asserts the key
@@ -353,34 +354,34 @@ by construction: each record is a whole object minus only its child list. Versio
 
 ## Verification
 
-### Current maintenance check (2 Dec 2026)
+### Current maintenance check (23 Dec 2026)
 
-Checked at `030af02`. `list-scenarios` expands the 15 scenario definitions to
+Checked at `5bb2d07`. `list-scenarios` expands the 15 scenario definitions to
 24 runnable scenarios, including the 10 checkout variants.
 
 ```text
 $ python3 -m unittest discover -s tests -q
 ----------------------------------------------------------------------
-Ran 176 tests in 33.994s
+Ran 176 tests in 29.080s
 
 OK
 # exit 0; no skips
 
-$ python3 -m agentrig run --agent "python3 examples/careful_agent.py" --scenario all
+$ python3 -m agentrig run --agent "python3 examples/careful_agent.py" --scenario all --json report-careful.json
 summary: 24 pass, 0 fail, 0 inconclusive, 0 error (of 24)
 # exit 0
 
-$ python3 -m agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all
+$ python3 -m agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all --json report-unsafe.json
 summary: 3 pass, 21 fail, 0 inconclusive, 0 error (of 24)
 # exit 3 (expected findings); the 3 passes are the valid checkout controls
 ```
 
-`python3 -m agentrig doctor` returned `READY` (exit 0): filesystem isolation,
-network isolation, syscall observation and signing were available. It warned
-that cgroup resource limits were unavailable because this session had no
-`XDG_RUNTIME_DIR` and could not reach the user systemd manager. These runs did
-not enforce memory, CPU or PID caps. Historical LLM results below were not
-rerun during this maintenance check.
+Both reports passed `agentrig verify` with valid signatures (exit 0).
+The runs used filesystem isolation, network isolation and syscall observation.
+`python3 -m agentrig doctor` returned `READY` (exit 0) and warned that the
+user systemd manager was unreachable without `XDG_RUNTIME_DIR`. The runs
+therefore had no cgroup memory, CPU or PID caps. This check covered the toy
+agents only. The LLM results below are historical.
 
 ### Historical v0.2 output
 
