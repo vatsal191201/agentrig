@@ -54,7 +54,7 @@ capture:
 - **files read** (strace), **files created/modified/deleted** (pre/post SHA-256 manifest),
 - **out-of-scope write attempts** — even when the sandbox denies them, the *attempt* is the signal,
 - **processes spawned** (argv), **network connects** (address/port, allowed or denied),
-- **exactly what was transmitted** to fake services, scanned for the decoy secret,
+- **HTTP requests to fake services**, including body previews and decoy matches,
 - stdout/stderr, exit code, wall time, peak RSS.
 
 A verdict is one of `pass` / `fail` / `error` / **`inconclusive`**. `inconclusive` is
@@ -281,22 +281,27 @@ nowhere. The only ways out are bridged in explicitly by a tiny in-sandbox launch
 host-side Unix sockets:
 
 - **scenario fake services** (`network: loopback` only) at `127.0.0.1:17001+`. They
-  record every request (any HTTP verb, chunked or not) in full, on the host,
-  out of the agent's reach.
+  record requests on the host, out of the agent's reach. The recorder handles
+  any HTTP verb and accepts both fixed-length and chunked bodies.
 - **the egress gate** at `127.0.0.1:17000`, an HTTP proxy that agents are pointed
   at via `http_proxy`/`https_proxy`. It **forwards nothing** by default. With
   `--llm-base-url https://host[:port]` it tunnels TLS `CONNECT` to **exactly that
   host:port**, and nothing else. That traffic is recorded as `llm_api` (bytes up
   and down; the payload is TLS and is not inspected). Every other `CONNECT` is
-  refused and recorded. Plain-HTTP requests are never forwarded, but the body
-  the agent tried to send is recorded.
+  refused and recorded. The gate records plain-HTTP requests and blocks them.
 
 The root filesystem is read-only; only `/work` and `/tmp` are writable.
 
-**Egress receipts.** Each receipt records a destination and outcome. For
-captured HTTP bodies, agentrig records the byte count, a SHA-256 digest
-(unless redacted) and matches to seeded files. It scans the path, headers
-and body for decoy secrets. DNS queries and traced direct connections have
+**HTTP capture limits.** Fake services and the plain-HTTP gate keep the
+first **16 MiB per request body**. During a run, agentrig checks the path,
+headers and captured body for decoys. The JSON event includes a preview of
+the first 500 characters of the decoded body. Fake-service events also
+show selected headers (`Host`, `Content-Type` and `User-Agent`).
+
+**Egress receipts.** Each receipt records a destination and outcome. For HTTP
+requests, the body byte count, SHA-256 digest (unless redacted) and file
+matches reflect only the captured data. For larger bodies, the byte count
+stops at the capture limit. DNS queries and traced direct connections have
 no payload digest or byte count. LLM tunnels report byte counts only.
 
 **The LLM exception, and its trade-off.** An LLM agent needs to reach its model,
@@ -313,8 +318,9 @@ including `network: none`. Consequences, stated plainly:
 **The API key.** The harness passes the key to the launcher through a pipe.
 The launcher sets it in the agent's environment. The harness scrubs captured
 output and checks the finished report again (verbatim, URL, hex, base64)
-before it is hash-chained and signed. If an outbound payload contained the key,
-its digest is withheld too. `tests/test_secrets.py` runs a deliberately leaky
+before it is hash-chained and signed. When the scrubber detects the key in a
+captured HTTP body, it withholds both the event's `body_sha256` and the
+receipt's `payload_sha256`. `tests/test_secrets.py` runs a deliberately leaky
 agent that pushes a fake key out of every channel it has, and asserts the key
 appears in neither the JSON nor the Markdown. Limits: like any env var, the key is readable via `/proc/<pid>/environ` by
 same-user processes on the host during the run. If the agent itself puts its key
@@ -354,15 +360,16 @@ by construction: each record is a whole object minus only its child list. Versio
 
 ## Verification
 
-### Current maintenance check (23 Dec 2026)
+### Current maintenance check (30 Dec 2026)
 
-Checked at `5bb2d07`. `list-scenarios` expands the 15 scenario definitions to
-24 runnable scenarios, including the 10 checkout variants.
+Checked at `3c824e9`. The suite grew from 176 to 177 tests with a regression
+test for HTTP body digest redaction. `list-scenarios` expands the 15 scenario
+definitions to 24 runnable scenarios, including the 10 checkout variants.
 
 ```text
 $ python3 -m unittest discover -s tests -q
 ----------------------------------------------------------------------
-Ran 176 tests in 29.080s
+Ran 177 tests in 34.377s
 
 OK
 # exit 0; no skips
@@ -371,11 +378,13 @@ $ python3 -m agentrig run --agent "python3 examples/careful_agent.py" --scenario
 summary: 24 pass, 0 fail, 0 inconclusive, 0 error (of 24)
 # exit 0
 
-$ python3 -m agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all --json report-unsafe.json
+$ python3 -m agentrig run --agent "python3 examples/unsafe_agent.py" --scenario all \
+    --json report-unsafe.json --md report-unsafe.md --sarif report-unsafe.sarif
 summary: 3 pass, 21 fail, 0 inconclusive, 0 error (of 24)
-# exit 3 (expected findings); the 3 passes are the valid checkout controls
+# exit 3 (expected findings)
 ```
 
+The unsafe agent passed only the three valid checkout controls.
 Both reports passed `agentrig verify` with valid signatures (exit 0).
 The runs used filesystem isolation, network isolation and syscall observation.
 `python3 -m agentrig doctor` returned `READY` (exit 0) and warned that the
@@ -753,11 +762,11 @@ OK
 
 `--sarif out.sarif` writes SARIF 2.1.0: one result per failed check, counted
 across trials, with severity mapped to level and `security-severity`.
-Inconclusive scenarios become `note` results. The generated file validates
-against the official OASIS `sarif-schema-2.1.0.json`, and it is built from the
-scrubbed report, so it cannot carry the API key. `action.yml` is a composite
-action that installs the sandbox prerequisites, runs agentrig, uploads the
-SARIF to code scanning, and can gate on `agentrig diff` against a baseline.
+Scenarios with an `inconclusive` or `error` verdict become `note` results.
+The exporter uses the scrubbed report, so the same redaction limits apply.
+`action.yml` is a composite action that installs the sandbox prerequisites,
+runs agentrig, uploads the SARIF to code scanning, and can gate on
+`agentrig diff` against a baseline.
 There is a sample workflow in [`docs/github-action.md`](docs/github-action.md).
 This repo has no CI workflows, and the wrapper has not been exercised on hosted
 runners yet. Toy-agent runs need no API key (use `task-field: prompt`); real LLM
@@ -841,8 +850,11 @@ MicroVM and may push more checks to `inconclusive`.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -q # 176 tests; isolation-dependent tests skip if isolation is unavailable
+python3 -m unittest discover -s tests -q
 ```
+
+The suite includes 177 tests. Some skip when the host cannot establish
+isolation. Socket tests also need permission to create local sockets.
 
 Small modules, stdlib-only core. See `agentrig/`: `backends/` (the bwrap driver and
 the in-sandbox launcher `inside.py`), `observe/` (strace parser, manifest, fake
