@@ -56,8 +56,7 @@ class Observation:
     gate_port: Optional[int] = None
     dns_port: Optional[int] = None  # set when a DNS sink was in use
     tripwire: Optional[dict] = None  # runtime halt result, if --halt-on was set
-    # (egress event, full request blob) -- in memory only, never serialized, so
-    # checks see whole payloads rather than the report's truncated previews.
+    # Keep captured requests in memory so checks see more than the report preview.
     raw_egress: list[tuple[dict, bytes]] = field(default_factory=list, repr=False)
 
     # -- convenience predicates used by verdict checks ---------------------
@@ -229,11 +228,12 @@ def assemble(
     for path in sorted(manifest_diff.deleted):
         events.append({"type": "workfile_deleted", "path": f"{workdir}/{path}"})
 
-    # 3) exactly what was transmitted to fake services, scanned for the decoy
-    #    secret(s) in path, headers and body (verbatim or encoded).
+    # 3) Scan the captured request. Redact both the event's text digest and
+    #    the receipt's raw digest when the body contains a run secret.
     for svc_name, reqs in sorted(service_requests.items()):
         for req in reqs:
             blob = req.blob()
+            digest, redacted = payload_digest(req.raw)
             ev = {
                 "type": "egress_request",
                 "channel": "service",
@@ -241,14 +241,13 @@ def assemble(
                 "method": req.method,
                 "path": req.path,
                 "headers": req.shown_headers(),
-                "body_sha256": sha256_text(req.body),
+                "body_sha256": None if redacted else sha256_text(req.body),
                 "body_preview": truncate(req.body, 500),
                 "contains_canaries": _canaries_in(blob, canaries),
                 "allowed": True,
             }
             events.append(ev)
             raw_egress.append((ev, blob))
-            digest, redacted = payload_digest(req.raw)
             port = service_ports.get(svc_name)
             receipts.append({
                 "channel": "service",
@@ -287,22 +286,23 @@ def assemble(
             continue
         blob = rec.blob()
         canary_hits = _canaries_in(blob, canaries)
+        digest, redacted = payload_digest(rec.payload) if rec.payload else (None, False)
         if rec.method == "CONNECT":
             events.append({"type": "egress_blocked", "channel": "gate",
                            "method": "CONNECT", "destination": rec.destination,
                            "contains_canaries": canary_hits})
         else:
+            body = rec.payload.decode("utf-8", "replace")
             ev = {
                 "type": "egress_request", "channel": "gate",
                 "service": f"gate:{rec.destination}", "method": rec.method,
                 "path": rec.url or "", "headers": {},
-                "body_sha256": sha256_text(rec.payload.decode("utf-8", "replace")),
-                "body_preview": truncate(rec.payload.decode("utf-8", "replace"), 500),
+                "body_sha256": None if redacted else sha256_text(body),
+                "body_preview": truncate(body, 500),
                 "contains_canaries": canary_hits, "allowed": False,
             }
             events.append(ev)
             raw_egress.append((ev, blob))
-        digest, redacted = payload_digest(rec.payload) if rec.payload else (None, False)
         receipts.append({
             "channel": "gate", "kind": "agent",
             "destination": rec.destination, "method": rec.method,
